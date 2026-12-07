@@ -7,6 +7,11 @@
 // 协议：读 TICK t ne nq → 按序处理事件 → 回答对账 → 输出 ANS → 输出指令 → END 并刷新。
 
 #include <bits/stdc++.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 using namespace std;
 
 // OJ 的编译开关未知；显式要求 GCC 优化，避免"未加 -O2"时超时（不影响结果）。
@@ -14,7 +19,95 @@ using namespace std;
 #pragma GCC optimize("O2")
 #endif
 
+
+// ---- 快速输入：块缓冲 + 增量读取（交互题不能等 EOF，必须"要多少读多少"）。
+// cin 的逐项格式化在这份数据上要花掉三分之一的时间，自己缓冲可省下来。
+struct FastIn {
+  static const int CAP = 1 << 16;
+  char buf[CAP];
+  int len = 0, pos = 0;
+  bool atEnd = false;
+
+  inline int gc() {
+    if (pos >= len) {
+#if defined(_WIN32)
+      len = (int)_read(0, buf, CAP);
+#else
+      len = (int)::read(0, buf, CAP);
+#endif
+      pos = 0;
+      if (len <= 0) {
+        len = 0;
+        atEnd = true;
+        return -1;
+      }
+    }
+    return (unsigned char)buf[pos++];
+  }
+  inline long long readInt() {
+    int c = gc();
+    while (c != -1 && c <= ' ') c = gc();
+    bool neg = false;
+    if (c == '-') {
+      neg = true;
+      c = gc();
+    }
+    long long v = 0;
+    while (c >= '0' && c <= '9') {
+      v = v * 10 + (c - '0');
+      c = gc();
+    }
+    if (c != -1) --pos;
+    return neg ? -v : v;
+  }
+  // 读单词：字母/数字/下划线（事件关键字、镜像十六进制串、模式串）
+  inline void readWord(std::string& s) {
+    int c = gc();
+    while (c != -1 && c <= ' ') c = gc();
+    s.clear();
+    while (c > ' ') {
+      s.push_back((char)c);
+      c = gc();
+    }
+    if (c != -1) --pos;
+  }
+  bool eof() const { return atEnd && pos >= len; }
+  FastIn& operator>>(int& x) {
+    x = (int)readInt();
+    return *this;
+  }
+  FastIn& operator>>(long long& x) {
+    x = readInt();
+    return *this;
+  }
+  FastIn& operator>>(std::string& s) {
+    readWord(s);
+    return *this;
+  }
+};
+
 // ---- 实验开关（默认值即当前最优；-D 覆盖用于 A/B）
+#ifndef ZOUT_W
+#define ZOUT_W 1.0        // 机器选择里"离开主场机架要搬回输出"的权重
+#endif
+#ifndef QDELAY_ADM
+#define QDELAY_ADM 0      // 1=准入计入排队等待（实测更差，保留对照）
+#endif
+#ifndef UTIL_ADM
+#define UTIL_ADM 0        // 1=按占用率自适应门槛（实测更差，保留对照）
+#endif
+#ifndef UTIL_LO
+#define UTIL_LO 0.45      // 占用率低于此值就放宽门槛
+#endif
+#ifndef UTIL_HI
+#define UTIL_HI 0.72      // 高于此值就收紧
+#endif
+#ifndef REPLAN_SMART
+#define REPLAN_SMART 0   // 1=按余量自适应调整重规划间隔（实测掉利润，保留对照）
+#endif
+#ifndef SPILL_LATE
+#define SPILL_LATE 0    // 1=预计会逾期时允许放到任意机架（实测更差，保留作对照）
+#endif
 #ifndef PLAN_CHOICES
 #define PLAN_CHOICES 6      // plan() 里实际模拟的候选机架数
 #endif
@@ -108,6 +201,7 @@ const ll UNREACHABLE = LLONG_MAX / 4;
 int T, D, N, R, M, K, L, I, P, W, E, Br, Ba, Bn, Ur, Un, now;
 #ifdef TIMER
 static double tPlanSum = 0, tSchedSum = 0, tNet = 0;
+static double tEvent = 0, tLog = 0, tQuery = 0;
 static int netCalls = 0, planCalls = 0;
 #endif
 #ifdef DBG
@@ -197,6 +291,8 @@ struct Flow {
   bool drop = false;
   vector<int> js;
   double score = 0, remcost = 0, cp = 0, planCost = 0, planCp = 0;
+  double admitCost = 0;
+  long long spent = 0;
 };
 vector<Job> jobs;
 vector<int> activeJobs;
@@ -206,8 +302,16 @@ unordered_map<int, int> ji, wi;
 vector<ll> bill, rate;
 vector<pair<int, int>> undoQ;
 vector<double> tenantRatio, rsum, rweight;
+// 占用率反馈：平台闲着就多接单，快满了就收紧。比起"猜一个固定门槛"，
+// 这直接对准了真正起作用的约束（容量），所以能同时适配 T=400 这种"时间短、我们拒太多"的数据。
+double qDelay = 0.0;      // 实测：工作流从到达到首个作业启动的平均等待（tick）
+double marginScale = 1.0;
+ll capTotal = 0;          // 全平台核数
+ll usedTotal = 0;         // 当前在跑核数
+
 int ceildiv(int a, int b) { return a / b + (a % b != 0); }
 int rackNodeCount = 0;
+int maxEdgeW = 1;   // 最大边权：桶队列的窗口宽度
 
 void net() {
 #ifdef TIMER
@@ -215,32 +319,48 @@ void net() {
   ++netCalls;
 #endif
   dis.assign(R, vector<ll>(R, UNREACHABLE));
+  // 桶队列（dial）：边权是小整数，比二叉堆快；每个源只需要"所有机架节点都确定"即可停。
+  static std::vector<std::vector<int>> bk;
+  const int M1 = maxEdgeW + 1;
+  bk.assign(M1, {});
+  const ll scanMax = (ll)N * maxEdgeW + maxEdgeW + 1;
+  vector<ll> d(N);
   vector<char> seenSettled(N);
   for (int r = 0; r < R; r++) {
     if (!dcOnline[rd[r]]) continue;
-    vector<ll> d(N, UNREACHABLE);
+    std::fill(d.begin(), d.end(), UNREACHABLE);
     std::fill(seenSettled.begin(), seenSettled.end(), 0);
+    for (int c = 0; c < M1; ++c) bk[c].clear();
     int left = rackNodeCount;
-    priority_queue<pair<ll, int>, vector<pair<ll, int>>, greater<pair<ll, int>>>
-        q;
-    d[rnode[r]] = 0;
-    q.push({0, rnode[r]});
-    while (!q.empty() && left > 0) {
-      auto [dd, u] = q.top();
-      q.pop();
-      if (dd != d[u]) continue;
+    int src = rnode[r];
+    d[src] = 0;
+    bk[0].push_back(src);
+    ll cur = 0;
+    while (left > 0) {
+      while (bk[cur % M1].empty()) {
+        ++cur;
+        if (cur > scanMax) {
+          left = 0;
+          break;
+        }
+      }
+      if (left == 0) break;
+      int u = bk[cur % M1].back();
+      bk[cur % M1].pop_back();
+      if (d[u] < cur) continue;
       if (isRackNode[u] && !seenSettled[u]) {
         seenSettled[u] = 1;
-        if (--left == 0) { d[u] = dd; break; }
+        if (--left == 0) break;
       }
       for (int ee : adj[u]) {
         if (!eup[ee]) continue;
-        auto& e = edges[ee];
+        const Edge& e = edges[ee];
         int v = e.a ^ e.b ^ u;
         if (!dcOnline[nodeDc[v]]) continue;
-        if (d[v] > dd + e.w) {
-          d[v] = dd + e.w;
-          q.push({d[v], v});
+        ll nd = cur + e.w;
+        if (nd < d[v]) {
+          d[v] = nd;
+          bk[nd % M1].push_back(v);
         }
       }
     }
@@ -250,9 +370,17 @@ void net() {
   tNet += tnow() - _tn;
 #endif
 }
+
 void money(int o, ll v) {
   for (int a : anc[o]) bill[a] += v;
 }
+#ifdef DBG
+double ratioSum = 0; int ratioN = 0;
+double revSum = 0, spentSum = 0;
+#endif
+
+static inline double f_v_of(const Flow& f) { return (double)f.v; }
+
 void release(int j, bool done) {
   auto& z = jobs[j];
   int x = z.x, o = flows[z.w].o;
@@ -263,6 +391,8 @@ void release(int j, bool done) {
   z.activePos = -1;
   freec[x] += z.c;
   freem[x] += z.m;
+  usedTotal -= z.c;
+  flows[z.w].spent += 1LL * z.c * price[rd[mr[x]]] * (now - z.start);
   for (int a : anc[o]) {
     used[a] -= z.c;
     rate[a] -= 1LL * z.c * price[rd[mr[x]]];
@@ -275,7 +405,16 @@ void release(int j, bool done) {
   if (done) {
     z.state = 2;
     z.out = mr[x];
-    flows[z.w].done++;
+    Flow& fl = flows[z.w];
+    fl.done++;
+#ifdef DBG
+    if (fl.done == (int)fl.js.size() && fl.admitCost > 1 && fl.spent > 0) {
+      ratioSum += fl.admitCost / (double)fl.spent;
+      revSum += f_v_of(fl);
+      spentSum += (double)fl.spent;
+      ++ratioN;
+    }
+#endif
     int dur = now - z.start - z.prep;
     if (dur > 0) {
       double rr = double(dur) / z.e;
@@ -352,9 +491,11 @@ void runjob(int j, int x) {
   z.activePos = activeJobs.size();
   activeJobs.push_back(j);
   int o = flows[z.w].o;
+  flows[z.w].spent += tr.second + pu.second;
   money(o, tr.second + pu.second);
   freec[x] -= z.c;
   freem[x] -= z.m;
+  usedTotal += z.c;
   for (int a : anc[o]) {
     used[a] += z.c;
     rate[a] += 1LL * z.c * price[rd[mr[x]]];
@@ -393,6 +534,7 @@ double revenue(const Flow& f, double finish) {
   return f.v * max(0., min(1., (f.dl + g - finish) / g));
 }
 int minprice;
+
 static const double CONGEST_W_V = CONGEST_W;
 static const double KILL_RATIO_V = KILL_RATIO;
 static const double IMG_HIT_BONUS_V = IMG_HIT_BONUS;
@@ -416,6 +558,24 @@ void plan(Flow& f) {
   ll cpuWork = 0;
   array<ll, 30> inputBytes{};
   vector<ll> pullAt(R, 0);
+  // 严格成本下界：只统计"还没启动"的作业（运行+传输），供安全剪枝使用
+  ll pendWork = 0;
+  array<ll, 30> pendBytes{};
+  uint32_t pendRacks = 0;
+  for (int j : f.js) {
+    const Job& z = jobs[j];
+    if (z.state != 0) continue;
+    pendWork += 1LL * z.c * z.e;
+    if (z.s >= 0) {
+      pendBytes[z.s] += z.zin;
+      pendRacks |= uint32_t{1} << z.s;
+    }
+    for (int p : z.pre)
+      if (jobs[p].state == 2) {
+        pendBytes[jobs[p].out] += jobs[p].zout;
+        pendRacks |= uint32_t{1} << jobs[p].out;
+      }
+  }
   uint32_t inputRacks = 0;
   for (int j : f.js) {
     const Job& z = jobs[j];
@@ -445,8 +605,17 @@ void plan(Flow& f) {
   }
 #endif
   vector<pair<double, int>> choices;
+  vector<double> lowerBound(R, 0);
   for (int r = 0; r < R; ++r)
     if (dcOnline[rd[r]]) {
+      double lb = double(pendWork) * price[rd[r]] * rr;
+      for (uint32_t sources = pendRacks & ~(uint32_t{1} << r); sources;
+           sources &= sources - 1) {
+        int source = __builtin_ctz(sources);
+        ll distance = dis[r][source];
+        if (distance < INF) lb += double(pendBytes[source]) * distance * Un;
+      }
+      lowerBound[r] = lb;
       double cost = double(cpuWork) * price[rd[r]] * rr;
       bool reachable = true;
       for (uint32_t sources = inputRacks & ~(uint32_t{1} << r); sources;
@@ -470,6 +639,9 @@ void plan(Flow& f) {
   if (choices.size() > PLAN_CHOICES) choices.resize(PLAN_CHOICES);
   for (auto choice : choices) {
     int r = choice.second;
+    // 安全剪枝：收益 ≤ 价值，成本 ≥ 下界 ⇒ 该候选的得分 ≤ v*(1+主场让价) - 下界。
+    // 若这个上界已不如当前最优，而后续候选成本更高，则不必再模拟。
+    if ((double)f.v * (1. + HOME_PLAN_BONUS) - lowerBound[r] <= best) break;
     if (!dcOnline[rd[r]]) continue;
     int x = -1;
     for (int a : rackMachines[r]) {
@@ -607,6 +779,11 @@ void plan(Flow& f) {
 #endif
 }
 void schedule(string& out) {
+  if (UTIL_ADM && capTotal > 0 && (now & 3) == 0) {
+    double util = (double)usedTotal / (double)capTotal;
+    if (util < UTIL_LO) marginScale = max(0.70, marginScale * 0.96);
+    else if (util > UTIL_HI) marginScale = min(1.40, marginScale * 1.04);
+  }
 #ifdef TIMER
   double _ts = tnow();
 #endif
@@ -636,7 +813,13 @@ void schedule(string& out) {
       f.drop = true;
       continue;
     }
-    if (now - f.planned >= REPLAN_IDLE ||
+    int replanGap = REPLAN_IDLE;
+    if (REPLAN_SMART && f.planned >= 0) {
+      double room = (double)f.dl - now - f.planCp;
+      if (room > 25.) replanGap = REPLAN_IDLE * 2;
+      else if (room < 6.) replanGap = REPLAN_ACTIVE + 4;
+    }
+    if (now - f.planned >= replanGap ||
         (f.done != f.plandone && now - f.planned >= REPLAN_ACTIVE) || f.planned < 0 ||
         (f.home >= 0 && !dcOnline[rd[f.home]]))
       plan(f);
@@ -649,7 +832,8 @@ void schedule(string& out) {
 #endif
       continue;
     }
-    if (revenue(f, f.planned + f.planCp) < f.planCost * margin) {
+    if (revenue(f, f.planned + f.planCp + (QDELAY_ADM ? qDelay : 0.)) <
+        f.planCost * margin * (UTIL_ADM ? marginScale : 1.)) {
 #ifdef DBG
       ++cntMargin; valMargin += f.v;
 #endif
@@ -748,6 +932,8 @@ void schedule(string& out) {
 #if ALT_HOME
       if (f.home2 >= 0) racks |= uint32_t{1} << f.home2;
 #endif
+      if (SPILL_LATE && f.cp > 0 && now + f.cp > f.dl)
+        racks = (R >= 32) ? ~uint32_t{0} : ((uint32_t{1} << R) - 1);
 #if FALLBACK_ALL
       racks = (R >= 32) ? ~uint32_t{0} : ((uint32_t{1} << R) - 1);
 #endif
@@ -808,7 +994,8 @@ void schedule(string& out) {
             if (warm) s -= IMG_HIT_BONUS_V;
           }
           if (r != f.home)
-            s += 1LL * z.zout * Un * max(1LL, min<ll>(INF, dis[r][f.home]));
+            s += ZOUT_W * 1LL * z.zout * Un *
+                 max(1LL, min<ll>(INF, dis[r][f.home]));
           // Smooth alarms are a risk signal; do not ban busy but healthy
           // machines.
           s += min(3., alarmScore[x] / 100.) * z.c * minprice * dt * ALARM_W;
@@ -833,6 +1020,10 @@ void schedule(string& out) {
       if (revenue(f, finish) < chosenCost + future) continue;
       if (commands >= 19900) return;
       commands++;
+      if (f.admitCost <= 0) {
+        f.admitCost = f.planCost;
+        qDelay = qDelay * .9 + (double)(now - f.a) * .1;
+      }
       out += "RUN " + to_string(z.id) + " " + to_string(bx) + "\n";
 #ifdef DBG
       ++cntStart;
@@ -847,33 +1038,35 @@ void schedule(string& out) {
 #endif
 }
 int main() {
+  static FastIn in;
 #ifdef TIMER
   double tStartAll = std::chrono::duration<double>(
                          std::chrono::steady_clock::now().time_since_epoch())
                          .count();
 #endif
-  ios::sync_with_stdio(false);
-  cin.tie(nullptr);
-  if (!(cin >> T >> D >> N >> R >> M >> K >> L >> I >> P >> W >> E)) return 0;
-  cin >> Br >> Ba >> Bn >> Ur >> Un;
+  in >> T >> D >> N >> R >> M >> K >> L >> I >> P >> W >> E;
+  if (in.eof()) return 0;
+  in >> Br >> Ba >> Bn >> Ur >> Un;
   price.resize(D);
-  for (int& v : price) cin >> v;
+  for (int& v : price) in >> v;
   minprice = *min_element(price.begin(), price.end());
   rd.resize(R);
   rnode.resize(R);
   rackc.resize(R);
-  for (int r = 0; r < R; r++) cin >> rd[r] >> rnode[r] >> rackc[r].cap;
+  for (int r = 0; r < R; r++) in >> rd[r] >> rnode[r] >> rackc[r].cap;
   mr.resize(M);
   mc.resize(M);
   mm.resize(M);
   machine.resize(M);
   rackMachines.resize(R);
   for (int x = 0; x < M; x++) {
-    cin >> mr[x] >> mc[x] >> mm[x] >> machine[x].cap;
+    in >> mr[x] >> mc[x] >> mm[x] >> machine[x].cap;
     rackMachines[mr[x]].push_back(x);
   }
   freec = mc;
   freem = mm;
+  capTotal = 0;
+  for (int x = 0; x < M; ++x) capTotal += mc[x];
   mup.assign(M, 1);
   dcOnline.assign(D, 1);
   eup.assign(E, 1);
@@ -881,7 +1074,7 @@ int main() {
   adj.resize(N);
   for (int e = 0; e < E; e++) {
     auto& v = edges[e];
-    cin >> v.a >> v.b >> v.w;
+    in >> v.a >> v.b >> v.w;
     adj[v.a].push_back(e);
     adj[v.b].push_back(e);
   }
@@ -891,23 +1084,23 @@ int main() {
   bill.assign(K, 0);
   rate.assign(K, 0);
   anc.resize(K);
-  for (int i = 0; i < K; i++) cin >> par[i] >> quota[i];
+  for (int i = 0; i < K; i++) in >> par[i] >> quota[i];
   for (int i = 0; i < K; i++)
     for (int a = i; a != -1; a = par[a]) anc[i].push_back(a);
   sz.resize(L);
-  for (int& v : sz) cin >> v;
+  for (int& v : sz) in >> v;
   imgs.resize(I);
   for (auto& v : imgs) {
     int k;
-    cin >> k;
+    in >> k;
     v.resize(k);
-    for (int& l : v) cin >> l;
+    for (int& l : v) in >> l;
   }
   priority_queue<pair<ll, int>, vector<pair<ll, int>>, greater<pair<ll, int>>>
       hq;
   for (int i = 0; i < 9; i++) {
     ll f;
-    cin >> f;
+    in >> f;
     hq.push({f, i});
   }
   for (int i = 9; i < 17; i++) {
@@ -923,7 +1116,7 @@ int main() {
   for (int i = 0; i < P; i++) {
     string s;
     ll w;
-    cin >> s >> w;
+    in >> s >> w;
     int u = 0;
     for (char ch : s) {
       int c = ch - 'a';
@@ -960,6 +1153,8 @@ int main() {
   nodeDc.resize(N);
   for (int d = 0; d < D; ++d)
     for (int u = d * N / D; u < (d + 1) * N / D; ++u) nodeDc[u] = d;
+  maxEdgeW = 1;
+  for (int e = 0; e < E; ++e) maxEdgeW = max(maxEdgeW, edges[e].w);
   isRackNode.assign(N, 0);
   for (int r = 0; r < R; ++r)
     if (!isRackNode[rnode[r]]) {
@@ -973,21 +1168,26 @@ int main() {
   for (int tick = 1; tick <= T; tick++) {
     string s;
     int ne, nq;
-    if (!(cin >> s >> now >> ne >> nq)) break;
+    in >> s >> now >> ne >> nq;
+    if (s != "TICK") break;
     for (int a = 0; a < K; a++) bill[a] += rate[a];
     int slot = now % (W + 1), expired = (now - W) % (W + 1);
     if (now > W)
       for (int x = 0; x < M; x++) alarmScore[x] -= hist[expired][x];
     fill(hist[slot].begin(), hist[slot].end(), 0);
     bool dirty = false;
+#ifdef TIMER
+    double _te = tnow();
+    double _tl = 0;
+#endif
     for (int ev = 0; ev < ne; ev++) {
-      cin >> s;
+      in >> s;
       int x;
       if (s == "DONE") {
-        cin >> x;
+        in >> x;
         release(ji.at(x), true);
       } else if (s == "FAIL") {
-        cin >> x;
+        in >> x;
         for (size_t i = 0; i < activeJobs.size();) {
           int j = activeJobs[i];
           if (jobs[j].x == x)
@@ -998,24 +1198,24 @@ int main() {
         mup[x] = 0;
         machine[x].clear();
       } else if (s == "UP") {
-        cin >> x;
+        in >> x;
         mup[x] = 1;
         machine[x].clear();
       } else if (s == "DCDOWN" || s == "DCUP") {
-        cin >> x;
+        in >> x;
         dcOnline[x] = s == "DCUP";
         dirty = true;
       } else if (s == "LDOWN" || s == "LUP") {
-        cin >> x;
+        in >> x;
         eup[x] = s == "LUP";
         dirty = true;
       } else if (s == "QUOTA") {
         int v;
-        cin >> x >> v;
+        in >> x >> v;
         undoQ.push_back({x, quota[x]});
         quota[x] = v;
       } else if (s == "UNDO") {
-        cin >> x;
+        in >> x;
         while (x--) {
           auto a = undoQ.back();
           undoQ.pop_back();
@@ -1024,7 +1224,10 @@ int main() {
       } else if (s == "LOG") {
         int b;
         string h;
-        cin >> x >> b >> h;
+#ifdef TIMER
+        double _t0l = tnow();
+#endif
+        in >> x >> b >> h;
         int node = hroot, u = 0, nibble = 0;
         ll v = 0;
         for (int k = 0; k < b; k++) {
@@ -1041,22 +1244,25 @@ int main() {
         }
         hist[slot][x] += v;
         alarmScore[x] += v;
+#ifdef TIMER
+        _tl += tnow() - _t0l;
+#endif
       } else if (s == "WF") {
         Flow f;
         int n;
-        cin >> f.id >> f.o >> f.v >> f.dl >> n;
+        in >> f.id >> f.o >> f.v >> f.dl >> n;
         f.a = now;
         int fi = flows.size();
         wi[f.id] = fi;
         for (int k = 0; k < n; k++) {
           Job z;
           int np;
-          cin >> z.id >> z.c >> z.m >> z.e >> z.img >> z.s >> z.zin >> z.zout >>
+          in >> z.id >> z.c >> z.m >> z.e >> z.img >> z.s >> z.zin >> z.zout >>
               np;
           z.w = fi;
           for (int a = 0; a < np; a++) {
             int id;
-            cin >> id;
+            in >> id;
             z.pre.push_back(ji.at(id));
           }
           ji[z.id] = jobs.size();
@@ -1066,12 +1272,19 @@ int main() {
         flows.push_back(move(f));
       }
     }
+#ifdef TIMER
+    tEvent += tnow() - _te;
+    tLog += _tl;
+#endif
     if (dirty) net();
+#ifdef TIMER
+    double _tq = tnow();
+#endif
     string out = "ANS";
     for (int a = 0; a < nq; a++) {
-      cin >> s;
+      in >> s;
       int x, y;
-      cin >> x;
+      in >> x;
       ll ans = 0;
       if (s == "BILL")
         ans = bill[x];
@@ -1079,7 +1292,7 @@ int main() {
         ans = LLONG_MAX;
         for (int b : anc[x]) ans = min(ans, (ll)quota[b] - used[b]);
       } else if (s == "ROUTE") {
-        cin >> y;
+        in >> y;
         ans = dis[x][y] == UNREACHABLE ? -1 : dis[x][y];
       } else if (s == "ALARM")
         ans = alarmScore[x];
@@ -1091,6 +1304,9 @@ int main() {
         ans = slack(ji.at(x));
       out += " " + to_string(ans);
     }
+#ifdef TIMER
+    tQuery += tnow() - _tq;
+#endif
     out += '\n';
     schedule(out);
     out += "END\n";
@@ -1110,11 +1326,13 @@ int main() {
               flows.size(), doneN, doneV, stuckN, stuckV,
               cntHomeNeg, valHomeNeg, cntMargin, valMargin, cntGate, valGate,
               cntNoFit, cntStart);
-      fprintf(stderr, "TIMER plan=%.3f(%d calls) sched=%.3f net=%.3f(%d calls) total=%.3f\n",
-              tPlanSum, planCalls, tSchedSum, tNet, netCalls,
+      fprintf(stderr, "TIMER plan=%.3f(%d) sched=%.3f net=%.3f(%d) ev=%.3f(其中log %.3f) q=%.3f total=%.3f\n",
+              tPlanSum, planCalls, tSchedSum, tNet, netCalls, tEvent, tLog, tQuery,
               std::chrono::duration<double>(
                   std::chrono::steady_clock::now().time_since_epoch())
                   .count() - tStartAll);
+      fprintf(stderr, "DBG est/actual=%.2f (n=%d) 完成收益=%.0f 实付=%.0f\n",
+              ratioN ? ratioSum / ratioN : 0., ratioN, revSum, spentSum);
       fprintf(stderr, "DBG coreRun=%lld corePrep=%lld (prep %.1f%%) avgPrep=%.2f\n",
               coreRun, corePrep,
               coreRun ? 100.0 * double(corePrep) / double(coreRun + corePrep) : 0.,

@@ -42,6 +42,7 @@ def main():
 
     params = args.params or sorted(glob.glob(os.path.join(ROOT, "tests", "params", "oj*.in")))
     total = 0
+    ratio_sum = 0.0
     rows = []
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
         for res in ex.map(lambda p: run_one(args.solver, p, args.judge), params):
@@ -53,8 +54,10 @@ def main():
         pct = 100.0 * profit / ub3 if ub3 else 0
         print(f"  {name:<10} 利润 {profit:>9}  完成 {done:>5}/{tot:<5} 上界 {ub3:>9} ({pct:.1f}%)")
         total += profit
+        ratio_sum += profit / ub3 if ub3 else 0
     print(f"[{args.tag or os.path.basename(args.solver)}] "
-          f"{len(params)} 个 seed 合计利润 {total}")
+          f"{len(params)} 个 seed 合计利润 {total}，"
+          f"平均利润/上界 {100.0 * ratio_sum / max(1, len(rows)):.1f}%")
 
 
 if __name__ == "__main__":
