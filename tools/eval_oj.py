@@ -53,7 +53,8 @@ def main():
         pct = 100.0 * profit / ub3 if ub3 else 0
         print(f"  {name:<10} 利润 {profit:>9}  完成 {done:>5}/{tot:<5} 上界 {ub3:>9} ({pct:.1f}%)")
         total += profit
-    print(f"[{args.tag or os.path.basename(args.solver)}] 合计利润 {total}")
+    print(f"[{args.tag or os.path.basename(args.solver)}] "
+          f"{len(params)} 个 seed 合计利润 {total}")
 
 
 if __name__ == "__main__":
